@@ -13,6 +13,8 @@ Pinned here (no workers spawn; receipts and run records are fabricated):
   * receipts bind the current dependency set and runtime configuration
   * a timeout kills Ringer's detached worker sessions, not just its own group
   * the controller re-runs each check and keeps its complete raw output
+  * checker and Ringer subprocesses write to files (no pipe an escaped child can
+    hold open), stay under the deadline, and may not leave processes behind
 """
 from __future__ import annotations
 
@@ -272,15 +274,50 @@ class KillTreeTests(unittest.TestCase):
 
 
 class ControllerCheckTests(unittest.TestCase):
+    def check(self, command: str, d: str, timeout: float = 30) -> dict:
+        return gate.run_controller_check(command, Path(d), timeout, Path(d) / "check.out", time.monotonic() + 60)
+
     def test_full_raw_output_is_kept(self) -> None:
         with tempfile.TemporaryDirectory() as d:
-            out = Path(d) / "check.out"
-            r = gate.run_controller_check("python3 -c \"print('x'*5000)\"; echo err >&2; exit 3", Path(d), 30, out)
+            r = self.check("python3 -c \"print('x'*5000)\"; echo err >&2; exit 3", d)
             self.assertEqual(r["exit"], 3)
-            data = out.read_bytes()
+            data = (Path(d) / "check.out").read_bytes()
             self.assertIn(b"x" * 5000, data)
             self.assertIn(b"err", data)
             self.assertEqual(r["output_sha"], gate.sha(data))
+
+    def test_timed_out_check_cannot_write_later(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            late = "import time; time.sleep(0.5); open('late.txt','w').write('x')"
+            r = self.check(f"python3 -c \"{late}\" & wait", d, timeout=0.1)
+            self.assertEqual(r["exit"], "TIMEOUT")
+            time.sleep(1.0)
+            self.assertFalse((Path(d) / "late.txt").exists(), "a checker descendant outlived the timeout")
+
+    def test_passing_check_that_leaves_a_process_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            r = self.check("python3 -c \"import subprocess; subprocess.Popen(['sleep','7395'], start_new_session=True)\"", d)
+            self.assertEqual(r["exit"], "LEFTOVER")
+            self.assertEqual(r["survivors"], [])
+            self.assertEqual(gate.cwd_inside(Path(d)), [])
+
+
+class BoundedRunTests(unittest.TestCase):
+    def test_escaped_child_holding_output_does_not_hang(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            started = time.monotonic()
+            r = gate.run_bounded([sys.executable, "-c",
+                                  "import subprocess; subprocess.Popen(['sleep','7394'], start_new_session=True); print('done')"],
+                                 cwd=Path(d), out_path=Path(d) / "out", deadline=time.monotonic() + 30, sweep=Path(d))
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual((r["exit"], r["survivors"]), ("LEFTOVER", []))
+            self.assertIn(b"done", (Path(d) / "out").read_bytes())
+
+    def test_deadline_kills_run(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            r = gate.run_bounded(["sleep", "7393"], cwd=Path(d), out_path=Path(d) / "out",
+                                 deadline=time.monotonic() + 0.5, sweep=Path(d))
+            self.assertEqual((r["exit"], r["survivors"]), ("TIMEOUT", []))
 
 
 class ChecksDirTests(GateFixture):

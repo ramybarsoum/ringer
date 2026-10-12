@@ -5,7 +5,9 @@ Ringer runs every task in a manifest concurrently and has no dependency field,
 so a PASS in one task cannot hold back another. This wrapper turns a sequence of
 Ringer manifests into gated stages:
 
-* each stage is its own `ringer.py run`, under a controller timeout;
+* each stage is its own `ringer.py run`; one stage deadline covers Ringer, the
+  controller's own check runs and receipt collection, and on expiry the gate kills
+  the process tree (best effort: see run_bounded);
 * a stage starts only if every stage it `needs` has a receipt that re-validates
   now: bound to that stage's name and manifest, its run record (copied into the
   receipt dir) is all-PASS for exactly the manifest's task keys, its artifacts
@@ -52,7 +54,6 @@ import signal
 import stat
 import subprocess
 import sys
-import threading
 import time
 import tomllib
 from pathlib import Path
@@ -198,15 +199,37 @@ def still_same(seen: dict[int, str]) -> list[int]:
     return [p for p, start in seen.items() if p in now and now[p][1] == start]
 
 
-def run_controller_check(command: str, cwd: Path, timeout: int, out_path: Path) -> dict:
-    """Execute a task's check independently of Ringer and keep its complete raw output."""
-    try:
-        cp = subprocess.run(command, shell=True, cwd=cwd, capture_output=True, timeout=timeout)
-        rc, data = cp.returncode, cp.stdout + b"\n--- stderr ---\n" + cp.stderr
-    except subprocess.TimeoutExpired as e:
-        rc, data = "TIMEOUT", (e.stdout or b"") + b"\n--- stderr ---\n" + (e.stderr or b"")
-    out_path.write_bytes(data)
-    return {"command": command, "exit": rc, "output_path": str(out_path), "output_sha": sha(data)}
+def run_bounded(cmd, *, cwd: Path, out_path: Path, deadline: float, sweep: Path,
+                shell: bool = False, env: dict | None = None) -> dict:
+    """Run cmd with output to a file (no pipe for an escaped child to hold open), poll its process
+    tree until it exits or the deadline passes, then kill the tree plus anything working inside
+    sweep. Exit is the return code, "TIMEOUT", or "LEFTOVER" if it exited but left processes behind.
+    Process-lifetime containment is best effort: a worker that double-forks between polls and
+    leaves sweep can survive."""
+    seen: dict[int, str] = {}
+    with out_path.open("wb") as out:
+        proc = subprocess.Popen(cmd, shell=shell, cwd=cwd, stdout=out, stderr=subprocess.STDOUT,
+                                stdin=subprocess.DEVNULL, env=env, start_new_session=True)
+        while proc.poll() is None and time.monotonic() < deadline:
+            table = proc_table()  # remember descendants (pid + start time) before they can be reparented
+            seen.update({p: table[p][1] for p in descendants(proc.pid) if p in table})
+            time.sleep(0.05)
+        if proc.poll() is None:
+            survivors = kill_tree(proc.pid, still_same(seen), sweep)
+            proc.wait(5)
+            return {"exit": "TIMEOUT", "leftovers": [], "survivors": survivors}
+    leftovers = sorted(set(still_same(seen) + cwd_inside(sweep)))
+    survivors = kill_tree(0, leftovers, sweep) if leftovers else []
+    return {"exit": "LEFTOVER" if leftovers else proc.returncode, "returncode": proc.returncode,
+            "leftovers": leftovers, "survivors": survivors}
+
+
+def run_controller_check(command: str, cwd: Path, timeout: float, out_path: Path, deadline: float) -> dict:
+    """Execute a task's check independently of Ringer, keep its complete raw output, and contain its processes."""
+    r = run_bounded(command, shell=True, cwd=cwd, out_path=out_path, sweep=cwd,
+                    deadline=min(time.monotonic() + timeout, deadline))
+    data = out_path.read_bytes()
+    return {"command": command, **r, "output_path": str(out_path), "output_sha": sha(data)}
 
 
 def inside(child: Path, parent: Path) -> bool:
@@ -398,32 +421,22 @@ class Gate:
         logs.mkdir(exist_ok=True)
         cmd = [sys.executable, str(RINGER), "--no-self-update", "run", str(rendered),
                "--no-dashboard", "--no-artifact"]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                env={**os.environ, "RINGER_NO_SELF_UPDATE": "1"}, start_new_session=True)
         out_path = logs / f"{name}.out"
-        seen: dict[int, str] = {}
         workdir = Path(manifest["workdir"]).resolve()
-        deadline = time.monotonic() + limit
-        reader = threading.Thread(target=lambda: out_path.write_text(proc.stdout.read() or ""))
-        reader.start()
-        while proc.poll() is None and time.monotonic() < deadline:
-            table = proc_table()  # remember workers (pid + start time) before they can be reparented
-            seen.update({p: table[p][1] for p in descendants(proc.pid) if p in table})
-            time.sleep(0.25)
-        if proc.poll() is None:
-            alive = kill_tree(proc.pid, still_same(seen), workdir)
-            reader.join(10)
-            raise Blocked(f"stage {name} exceeded controller timeout {limit}s; survivors after kill: {alive}")
-        reader.join()
-        out = out_path.read_text()
-        leftovers = still_same(seen) + cwd_inside(workdir)
-        if leftovers:
-            survivors = kill_tree(0, leftovers, workdir)
-            raise Blocked(f"stage {name} left background processes {sorted(set(leftovers))} after Ringer exited; "
-                          f"killed, survivors: {survivors}")
+        workdir.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + limit  # covers Ringer, controller checks and receipt collection
+        r = run_bounded(cmd, cwd=self.root, out_path=out_path, deadline=deadline, sweep=workdir,
+                        env={**os.environ, "RINGER_NO_SELF_UPDATE": "1"})
+        if r["exit"] == "TIMEOUT":
+            raise Blocked(f"stage {name} exceeded controller timeout {limit}s; survivors after kill: {r['survivors']}")
+        if r["exit"] == "LEFTOVER":
+            raise Blocked(f"stage {name} left background processes {r['leftovers']} after Ringer exited; "
+                          f"killed, survivors: {r['survivors']}")
+        proc_returncode = r["exit"]
+        out = out_path.read_text(errors="replace")
         m = re.search(r"run_id:\s*(\S+)", out or "")
         if not m:
-            raise Blocked(f"ringer exited {proc.returncode} without a run_id")
+            raise Blocked(f"ringer exited {proc_returncode} without a run_id")
         run_file = runs_dir() / f"{m.group(1)}.json"
         run_copy = self.receipts / f"{name}.run.json"
         shutil.copyfile(run_file, run_copy)
@@ -450,8 +463,10 @@ class Gate:
         for k, t in tasks.items():
             taskdir = Path(t["taskdir"])
             spec_t = manifest_task(manifest, k)
-            ctl = run_controller_check(spec_t["check"], taskdir, int(spec_t.get("check_timeout_s", 60)),
-                                       self.receipts / f"{name}.{k}.check.out") if taskdir.is_dir() else {"exit": "NO_TASKDIR"}
+            if time.monotonic() >= deadline:
+                raise Blocked(f"stage {name} exceeded controller timeout {limit}s during controller checks")
+            ctl = run_controller_check(spec_t["check"], taskdir, float(spec_t.get("check_timeout_s", 60)),
+                                       self.receipts / f"{name}.{k}.check.out", deadline) if taskdir.is_dir() else {"exit": "NO_TASKDIR"}
             if ctl["exit"] != 0 and verdict == "PASS":
                 verdict = "FAIL"
                 problems.append(f"{k}: controller re-run of the check exited {ctl['exit']}")
@@ -468,7 +483,7 @@ class Gate:
                       "controller_check": ctl}
         receipt = {
             "pipeline": self.p.get("name"), "stage": name, "run_id": run["run_id"], "verdict": verdict,
-            "verdicts": verdicts, "problems": problems, "ringer_exit": proc.returncode,
+            "verdicts": verdicts, "problems": problems, "ringer_exit": proc_returncode,
             "manifest_sha": file_sha(mpath), "rendered_manifest_sha": file_sha(rendered), "binding": self.binding(st),
             "run_record_sha": file_sha(run_copy), "checks_digest": checks_before,
             "inputs_digest": inputs_before,
