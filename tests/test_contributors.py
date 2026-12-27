@@ -27,6 +27,10 @@ EXCLUDED_AUTHORS = {
     "jonathan edwards",
     "nate jones",
     "github",
+    # Fork side: this repo's own maintainer is not a community contributor to it,
+    # exactly as the upstream maintainers above are not. Community PRs to the
+    # fork still have to be credited.
+    "ramy barsoum",
 }
 EXCLUDED_AUTHOR_PREFIXES = ("claude", "cursor")
 EXCLUDED_HANDLES = {
